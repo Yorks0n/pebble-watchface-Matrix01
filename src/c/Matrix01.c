@@ -3,7 +3,7 @@
 
 typedef struct {
   bool active;
-  int phase;
+  uint32_t phase;
   uint8_t tail;
   uint16_t offset_ms;
   uint16_t duration_ms;
@@ -13,7 +13,9 @@ typedef struct {
 static Window *s_window;
 static Layer *s_canvas_layer;
 static AppTimer *s_anim_timer;
-static uint64_t s_anim_start_ms;
+static uint64_t s_last_frame_ms;
+static bool s_rain_active;
+static uint64_t s_rain_end_ms;
 
 static int s_cell_w;
 static int s_cell_h;
@@ -41,6 +43,11 @@ static uint64_t s_transition_start_ms;
 static const uint16_t ANIM_FRAME_MS = 50; // 20 FPS
 static const uint16_t ANIM_DURATION_MS = 3000;
 static const uint16_t TRANSITION_MS = 500;
+static const uint16_t RAIN_RUN_MS = 2000;
+static const uint16_t FIRST_RUN_MS = 3000;
+static const uint32_t PERSIST_KEY_FIRST_RUN = 1;
+
+static void prv_start_rain(uint16_t duration_ms);
 
 static const uint8_t DIGITS[10][7] = {
   {0x1F,0x11,0x11,0x11,0x11,0x11,0x1F}, // 0
@@ -220,16 +227,12 @@ static void prv_start_animation_for_mask(void) {
   }
   for(int x = 0; x < s_cols; x++) {
     s_col_anim[x].active = true;
-    s_col_anim[x].phase = 0;
     s_col_anim[x].tail = (rand() % 5) + 8; // 8..12
     s_col_anim[x].offset_ms = (uint16_t)(rand() % 500);
     s_col_anim[x].duration_ms = (uint16_t)(2200 + (rand() % 1800)); // 2.2s..4.0s
+    s_col_anim[x].phase = (uint32_t)(s_col_anim[x].offset_ms % s_col_anim[x].duration_ms);
     s_col_anim[x].seed = (uint32_t)rand();
   }
-  time_t now;
-  uint16_t ms;
-  time_ms(&now, &ms);
-  s_anim_start_ms = ((uint64_t)now * 1000u) + ms;
 }
 
 static bool prv_any_active_anim(void) {
@@ -264,11 +267,36 @@ static void prv_update_time(bool force_animate) {
 
 static void prv_anim_timer_callback(void *context) {
   s_anim_timer = NULL;
+  time_t now;
+  uint16_t ms;
+  time_ms(&now, &ms);
+  uint64_t now_ms = ((uint64_t)now * 1000u) + ms;
+  uint32_t delta_ms = 0;
+  if(now_ms > s_last_frame_ms) {
+    uint64_t diff = now_ms - s_last_frame_ms;
+    if(diff > 1000) {
+      diff = ANIM_FRAME_MS;
+    }
+    delta_ms = (uint32_t)diff;
+  }
+  s_last_frame_ms = now_ms;
+
+  if(s_rain_active && now_ms >= s_rain_end_ms) {
+    s_rain_active = false;
+  }
+  if(s_rain_active) {
+    for(int x = 0; x < s_cols; x++) {
+      if(!s_col_anim[x].active) {
+        continue;
+      }
+      uint32_t duration = s_col_anim[x].duration_ms;
+      if(duration == 0) {
+        duration = 1;
+      }
+      s_col_anim[x].phase = (s_col_anim[x].phase + delta_ms) % duration;
+    }
+  }
   if(s_transition_active) {
-    time_t now;
-    uint16_t ms;
-    time_ms(&now, &ms);
-    uint64_t now_ms = ((uint64_t)now * 1000u) + ms;
     if(now_ms - s_transition_start_ms >= TRANSITION_MS) {
       s_transition_active = false;
       if(s_transition) {
@@ -277,7 +305,22 @@ static void prv_anim_timer_callback(void *context) {
     }
   }
   layer_mark_dirty(s_canvas_layer);
-  s_anim_timer = app_timer_register(ANIM_FRAME_MS, prv_anim_timer_callback, NULL);
+  if(s_rain_active || s_transition_active) {
+    s_anim_timer = app_timer_register(ANIM_FRAME_MS, prv_anim_timer_callback, NULL);
+  }
+}
+
+static void prv_start_rain(uint16_t duration_ms) {
+  time_t now;
+  uint16_t ms;
+  time_ms(&now, &ms);
+  uint64_t now_ms = ((uint64_t)now * 1000u) + ms;
+  s_last_frame_ms = now_ms;
+  s_rain_active = true;
+  s_rain_end_ms = now_ms + duration_ms;
+  if(!s_anim_timer) {
+    s_anim_timer = app_timer_register(ANIM_FRAME_MS, prv_anim_timer_callback, NULL);
+  }
 }
 
 static void prv_tick_handler(struct tm *tick_time, TimeUnits units_changed) {
@@ -317,6 +360,8 @@ static void prv_tick_handler(struct tm *tick_time, TimeUnits units_changed) {
       s_transition_start_ms = ((uint64_t)now * 1000u) + ms;
       s_transition_active = true;
     }
+
+    prv_start_rain(RAIN_RUN_MS);
 
     layer_mark_dirty(s_canvas_layer);
   }
@@ -372,34 +417,32 @@ static void prv_canvas_update(Layer *layer, GContext *ctx) {
     }
   }
 
-  // draw animated columns (tail + head)
   time_t now;
   uint16_t ms;
   time_ms(&now, &ms);
   uint64_t now_ms = ((uint64_t)now * 1000u) + ms;
-  uint64_t elapsed = (now_ms > s_anim_start_ms) ? (now_ms - s_anim_start_ms) : 0;
 
+  // draw animated columns (tail + head), freeze when rain inactive
   for(int x = 0; x < s_cols; x++) {
     if(!s_col_anim[x].active) {
       continue;
     }
     int tail = s_col_anim[x].tail;
-    uint64_t col_elapsed = elapsed + s_col_anim[x].offset_ms;
-    uint32_t duration = s_col_anim[x].duration_ms;
-    uint32_t phase = (uint32_t)(col_elapsed % duration);
+    uint32_t duration = s_col_anim[x].duration_ms ? s_col_anim[x].duration_ms : 1;
+    uint32_t phase = s_col_anim[x].phase % duration;
     int head_y = (int)((phase * (uint64_t)(s_rows + tail)) / duration);
     for(int y = 0; y < s_rows; y++) {
       uint8_t glyph = (uint8_t)((s_col_anim[x].seed + (uint32_t)(y * 37) + (phase / 120)) % 52);
       if(y == head_y) {
         if(y >= 0 && y < s_rows) {
-          prv_draw_glyph(ctx, x, y, GColorWhite, glyph);
+          prv_draw_glyph(ctx, x, y, GColorInchworm, glyph);
         }
       } else if(y < head_y && y >= head_y - tail) {
 #ifdef PBL_COLOR
         int dist = head_y - y;
         GColor c = GColorDarkGreen;
         if(dist == 1 || dist == 2) {
-          c = GColorInchworm;
+          c = GColorGreen;
         } else if(dist == 3 || dist == 4 || dist == 5) {
           c = GColorIslamicGreen;
         }
@@ -498,6 +541,18 @@ static void prv_canvas_update(Layer *layer, GContext *ctx) {
   }
 }
 
+static void prv_focus_handler(bool in_focus) {
+  if(in_focus) {
+    prv_start_rain(RAIN_RUN_MS);
+  }
+}
+
+static void prv_accel_tap_handler(AccelAxisType axis, int32_t direction) {
+  (void)axis;
+  (void)direction;
+  prv_start_rain(RAIN_RUN_MS);
+}
+
 static void prv_window_load(Window *window) {
   Layer *window_layer = window_get_root_layer(window);
   GRect bounds = layer_get_bounds(window_layer);
@@ -549,8 +604,11 @@ static void prv_window_load(Window *window) {
   s_prev_hour_seed = s_hour_seed;
   s_transition_active = false;
   prv_start_animation_for_mask();
-  if(!s_anim_timer) {
-    s_anim_timer = app_timer_register(ANIM_FRAME_MS, prv_anim_timer_callback, NULL);
+  s_rain_active = false;
+
+  if(!persist_exists(PERSIST_KEY_FIRST_RUN) || !persist_read_bool(PERSIST_KEY_FIRST_RUN)) {
+    persist_write_bool(PERSIST_KEY_FIRST_RUN, true);
+    prv_start_rain(FIRST_RUN_MS);
   }
 }
 
@@ -586,11 +644,15 @@ static void prv_init(void) {
   });
 
   tick_timer_service_subscribe(MINUTE_UNIT, prv_tick_handler);
+  app_focus_service_subscribe(prv_focus_handler);
+  accel_tap_service_subscribe(prv_accel_tap_handler);
 
   window_stack_push(s_window, true);
 }
 
 static void prv_deinit(void) {
+  accel_tap_service_unsubscribe();
+  app_focus_service_unsubscribe();
   tick_timer_service_unsubscribe();
   window_destroy(s_window);
 }
