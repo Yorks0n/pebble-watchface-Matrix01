@@ -22,14 +22,25 @@ static int s_rows;
 
 static uint8_t *s_time_mask; // 1 = part of time glyph
 static uint8_t *s_time_owner; // 0..3 digit index, 0xFF = none
+static uint8_t *s_prev_mask;
+static uint8_t *s_prev_owner;
+static uint8_t *s_transition; // 0 none, 1 fade-out, 2 fade-in
 static ColAnim *s_col_anim;
 static int s_last_minute = -1;
 static uint8_t s_digit_vals[4];
 static int s_digit_origin_col[4];
 static int s_digit_origin_row[4];
+static uint8_t s_prev_digit_vals[4];
+static int s_prev_digit_origin_col[4];
+static int s_prev_digit_origin_row[4];
+static uint8_t s_hour_seed;
+static uint8_t s_prev_hour_seed;
+static bool s_transition_active;
+static uint64_t s_transition_start_ms;
 
 static const uint16_t ANIM_FRAME_MS = 50; // 20 FPS
 static const uint16_t ANIM_DURATION_MS = 3000;
+static const uint16_t TRANSITION_MS = 500;
 
 static const uint8_t DIGITS[10][7] = {
   {0x1F,0x11,0x11,0x11,0x11,0x11,0x1F}, // 0
@@ -164,6 +175,7 @@ static void prv_build_time_mask(struct tm *t) {
   } else {
     strftime(buf, sizeof(buf), "%I%M", t);
   }
+  s_hour_seed = (uint8_t)t->tm_hour;
   s_digit_vals[0] = (uint8_t)(buf[0] - '0');
   s_digit_vals[1] = (uint8_t)(buf[1] - '0');
   s_digit_vals[2] = (uint8_t)(buf[2] - '0');
@@ -252,6 +264,18 @@ static void prv_update_time(bool force_animate) {
 
 static void prv_anim_timer_callback(void *context) {
   s_anim_timer = NULL;
+  if(s_transition_active) {
+    time_t now;
+    uint16_t ms;
+    time_ms(&now, &ms);
+    uint64_t now_ms = ((uint64_t)now * 1000u) + ms;
+    if(now_ms - s_transition_start_ms >= TRANSITION_MS) {
+      s_transition_active = false;
+      if(s_transition) {
+        memset(s_transition, 0, s_cols * s_rows);
+      }
+    }
+  }
   layer_mark_dirty(s_canvas_layer);
   s_anim_timer = app_timer_register(ANIM_FRAME_MS, prv_anim_timer_callback, NULL);
 }
@@ -259,7 +283,41 @@ static void prv_anim_timer_callback(void *context) {
 static void prv_tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   bool minute_changed = (s_last_minute != tick_time->tm_min);
   if(minute_changed) {
+    if(s_prev_mask && s_time_mask) {
+      memcpy(s_prev_mask, s_time_mask, s_cols * s_rows);
+    }
+    if(s_prev_owner && s_time_owner) {
+      memcpy(s_prev_owner, s_time_owner, s_cols * s_rows);
+    }
+    memcpy(s_prev_digit_vals, s_digit_vals, sizeof(s_digit_vals));
+    memcpy(s_prev_digit_origin_col, s_digit_origin_col, sizeof(s_digit_origin_col));
+    memcpy(s_prev_digit_origin_row, s_digit_origin_row, sizeof(s_digit_origin_row));
+    s_prev_hour_seed = s_hour_seed;
+
     prv_build_time_mask(tick_time);
+
+    if(s_transition) {
+      for(int y = 0; y < s_rows; y++) {
+        for(int x = 0; x < s_cols; x++) {
+          int idx = mask_idx(x, y);
+          uint8_t prev = s_prev_mask ? s_prev_mask[idx] : 0;
+          uint8_t cur = s_time_mask ? s_time_mask[idx] : 0;
+          if(prev && !cur) {
+            s_transition[idx] = 1;
+          } else if(!prev && cur) {
+            s_transition[idx] = 2;
+          } else {
+            s_transition[idx] = 0;
+          }
+        }
+      }
+      time_t now;
+      uint16_t ms;
+      time_ms(&now, &ms);
+      s_transition_start_ms = ((uint64_t)now * 1000u) + ms;
+      s_transition_active = true;
+    }
+
     layer_mark_dirty(s_canvas_layer);
   }
 }
@@ -308,7 +366,7 @@ static void prv_canvas_update(Layer *layer, GContext *ctx) {
       }
       int local_x = x - s_digit_origin_col[owner];
       int local_y = y - s_digit_origin_row[owner];
-      uint8_t glyph = (uint8_t)((s_digit_vals[owner] * 97u + owner * 131u +
+      uint8_t glyph = (uint8_t)((s_hour_seed * 97u + owner * 131u +
                                  (uint32_t)(local_x * 17) + (uint32_t)(local_y * 23)) % 52);
       prv_draw_glyph(ctx, x, y, GColorWhite, glyph);
     }
@@ -365,9 +423,76 @@ static void prv_canvas_update(Layer *layer, GContext *ctx) {
         }
         int local_x = x - s_digit_origin_col[owner];
         int local_y = y - s_digit_origin_row[owner];
-        uint8_t glyph = (uint8_t)((s_digit_vals[owner] * 97u + owner * 131u +
+        uint8_t glyph = (uint8_t)((s_hour_seed * 97u + owner * 131u +
                                    (uint32_t)(local_x * 17) + (uint32_t)(local_y * 23)) % 52);
         prv_draw_glyph(ctx, x, y, GColorWhite, glyph);
+      }
+    }
+  }
+
+  if(s_transition_active && s_transition) {
+    uint64_t t_elapsed = (now_ms > s_transition_start_ms) ? (now_ms - s_transition_start_ms) : 0;
+    if(t_elapsed > TRANSITION_MS) {
+      t_elapsed = TRANSITION_MS;
+    }
+    for(int y = 0; y < s_rows; y++) {
+      for(int x = 0; x < s_cols; x++) {
+        int idx = mask_idx(x, y);
+        uint8_t tr = s_transition[idx];
+        if(tr == 0) {
+          continue;
+        }
+        GColor c = GColorBlack;
+        if(tr == 1) {
+          if(t_elapsed < 150) {
+            c = GColorWhite;
+          } else if(t_elapsed < 300) {
+            c = GColorBlack;
+          } else if(t_elapsed < 450) {
+            c = GColorWhite;
+          } else {
+            uint64_t fade = t_elapsed - 450;
+            uint32_t step = (uint32_t)((fade * 4) / (TRANSITION_MS - 450));
+            if(step == 0) {
+              c = GColorInchworm;
+            } else if(step == 1) {
+              c = GColorIslamicGreen;
+            } else if(step == 2) {
+              c = GColorDarkGreen;
+            } else {
+              c = GColorBlack;
+            }
+          }
+          uint8_t owner = s_prev_owner ? s_prev_owner[idx] : 0xFF;
+          if(owner == 0xFF) {
+            continue;
+          }
+          int local_x = x - s_prev_digit_origin_col[owner];
+          int local_y = y - s_prev_digit_origin_row[owner];
+          uint8_t glyph = (uint8_t)((s_prev_hour_seed * 97u + owner * 131u +
+                                     (uint32_t)(local_x * 17) + (uint32_t)(local_y * 23)) % 52);
+          prv_draw_glyph(ctx, x, y, c, glyph);
+        } else if(tr == 2) {
+          uint32_t step = (uint32_t)((t_elapsed * 3) / TRANSITION_MS);
+          if(step == 0) {
+            c = GColorDarkGreen;
+          } else if(step == 1) {
+            c = GColorIslamicGreen;
+          } else if(step == 2) {
+            c = GColorInchworm;
+          } else {
+            c = GColorWhite;
+          }
+          uint8_t owner = s_time_owner ? s_time_owner[idx] : 0xFF;
+          if(owner == 0xFF) {
+            continue;
+          }
+          int local_x = x - s_digit_origin_col[owner];
+          int local_y = y - s_digit_origin_row[owner];
+          uint8_t glyph = (uint8_t)((s_hour_seed * 97u + owner * 131u +
+                                     (uint32_t)(local_x * 17) + (uint32_t)(local_y * 23)) % 52);
+          prv_draw_glyph(ctx, x, y, c, glyph);
+        }
       }
     }
   }
@@ -383,12 +508,24 @@ static void prv_window_load(Window *window) {
 
   s_time_mask = malloc(s_cols * s_rows);
   s_time_owner = malloc(s_cols * s_rows);
+  s_prev_mask = malloc(s_cols * s_rows);
+  s_prev_owner = malloc(s_cols * s_rows);
+  s_transition = malloc(s_cols * s_rows);
   s_col_anim = malloc(sizeof(ColAnim) * s_cols);
   if(s_time_mask) {
     memset(s_time_mask, 0, s_cols * s_rows);
   }
   if(s_time_owner) {
     memset(s_time_owner, 0xFF, s_cols * s_rows);
+  }
+  if(s_prev_mask) {
+    memset(s_prev_mask, 0, s_cols * s_rows);
+  }
+  if(s_prev_owner) {
+    memset(s_prev_owner, 0xFF, s_cols * s_rows);
+  }
+  if(s_transition) {
+    memset(s_transition, 0, s_cols * s_rows);
   }
   if(s_col_anim) {
     memset(s_col_anim, 0, sizeof(ColAnim) * s_cols);
@@ -400,6 +537,17 @@ static void prv_window_load(Window *window) {
 
   s_last_minute = -1;
   prv_update_time(false);
+  if(s_prev_mask && s_time_mask) {
+    memcpy(s_prev_mask, s_time_mask, s_cols * s_rows);
+  }
+  if(s_prev_owner && s_time_owner) {
+    memcpy(s_prev_owner, s_time_owner, s_cols * s_rows);
+  }
+  memcpy(s_prev_digit_vals, s_digit_vals, sizeof(s_digit_vals));
+  memcpy(s_prev_digit_origin_col, s_digit_origin_col, sizeof(s_digit_origin_col));
+  memcpy(s_prev_digit_origin_row, s_digit_origin_row, sizeof(s_digit_origin_row));
+  s_prev_hour_seed = s_hour_seed;
+  s_transition_active = false;
   prv_start_animation_for_mask();
   if(!s_anim_timer) {
     s_anim_timer = app_timer_register(ANIM_FRAME_MS, prv_anim_timer_callback, NULL);
@@ -418,6 +566,12 @@ static void prv_window_unload(Window *window) {
   s_time_mask = NULL;
   free(s_time_owner);
   s_time_owner = NULL;
+  free(s_prev_mask);
+  s_prev_mask = NULL;
+  free(s_prev_owner);
+  s_prev_owner = NULL;
+  free(s_transition);
+  s_transition = NULL;
   free(s_col_anim);
   s_col_anim = NULL;
 }
