@@ -1,0 +1,31 @@
+{
+  "name": "Matrix01",
+  "author": "Yorks0n",
+  "version": "1.0.0",
+  "keywords": ["TheMatirx","Matrix","matrix"],
+  "private": true,
+  "dependencies": {},
+  "pebble": {
+    "displayName": "Matrix01",
+    "uuid": "8f06c13b-cbdf-45d4-8318-6c24672593f6",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "aplite",
+      "basalt",
+      "chalk",
+      "diorite",
+      "emery",
+      "flint"
+    ],
+    "watchapp": {
+      "watchface": true
+    },
+    "messageKeys": [
+      "dummy"
+    ],
+    "resources": {
+      "media": []
+    }
+  }
+}

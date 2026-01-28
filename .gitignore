@@ -1,0 +1,8 @@
+build/
+.lock-waf*
+.waf-*
+node_modules/
+.DS_Store
+.vscode/
+.idea/
+.cursor/
