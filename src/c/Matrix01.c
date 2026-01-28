@@ -21,9 +21,12 @@ static int s_cols;
 static int s_rows;
 
 static uint8_t *s_time_mask; // 1 = part of time glyph
+static uint8_t *s_time_owner; // 0..3 digit index, 0xFF = none
 static ColAnim *s_col_anim;
 static int s_last_minute = -1;
-static uint32_t s_time_seed;
+static uint8_t s_digit_vals[4];
+static int s_digit_origin_col[4];
+static int s_digit_origin_row[4];
 
 static const uint16_t ANIM_FRAME_MS = 50; // 20 FPS
 static const uint16_t ANIM_DURATION_MS = 3000;
@@ -123,16 +126,22 @@ static void prv_clear_mask(void) {
     return;
   }
   memset(s_time_mask, 0, s_cols * s_rows);
+  if(s_time_owner) {
+    memset(s_time_owner, 0xFF, s_cols * s_rows);
+  }
 }
 
-static void prv_set_mask_cell(int x, int y) {
+static void prv_set_mask_cell(int x, int y, uint8_t owner) {
   if(x < 0 || y < 0 || x >= s_cols || y >= s_rows) {
     return;
   }
   s_time_mask[mask_idx(x, y)] = 1;
+  if(s_time_owner) {
+    s_time_owner[mask_idx(x, y)] = owner;
+  }
 }
 
-static void prv_draw_digit(int digit, int col_start, int row_start) {
+static void prv_draw_digit(int digit, int col_start, int row_start, uint8_t owner) {
   if(digit < 0 || digit > 9) {
     return;
   }
@@ -140,7 +149,7 @@ static void prv_draw_digit(int digit, int col_start, int row_start) {
     uint8_t row = DIGITS[digit][r];
     for(int c = 0; c < 5; c++) {
       if(row & (1 << (4 - c))) {
-        prv_set_mask_cell(col_start + c, row_start + r);
+        prv_set_mask_cell(col_start + c, row_start + r, owner);
       }
     }
   }
@@ -155,7 +164,10 @@ static void prv_build_time_mask(struct tm *t) {
   } else {
     strftime(buf, sizeof(buf), "%I%M", t);
   }
-  s_time_seed = (uint32_t)((t->tm_hour << 8) | t->tm_min);
+  s_digit_vals[0] = (uint8_t)(buf[0] - '0');
+  s_digit_vals[1] = (uint8_t)(buf[1] - '0');
+  s_digit_vals[2] = (uint8_t)(buf[2] - '0');
+  s_digit_vals[3] = (uint8_t)(buf[3] - '0');
 
   const int line_cols = 5 + 1 + 5;
   const int line_rows = 7;
@@ -171,15 +183,23 @@ static void prv_build_time_mask(struct tm *t) {
   }
 
   int col = start_col;
-  prv_draw_digit(buf[0] - '0', col, start_row);
+  s_digit_origin_col[0] = col;
+  s_digit_origin_row[0] = start_row;
+  prv_draw_digit(s_digit_vals[0], col, start_row, 0);
   col += 6;
-  prv_draw_digit(buf[1] - '0', col, start_row);
+  s_digit_origin_col[1] = col;
+  s_digit_origin_row[1] = start_row;
+  prv_draw_digit(s_digit_vals[1], col, start_row, 1);
 
   col = start_col;
   int row2 = start_row + line_rows + gap_rows;
-  prv_draw_digit(buf[2] - '0', col, row2);
+  s_digit_origin_col[2] = col;
+  s_digit_origin_row[2] = row2;
+  prv_draw_digit(s_digit_vals[2], col, row2, 2);
   col += 6;
-  prv_draw_digit(buf[3] - '0', col, row2);
+  s_digit_origin_col[3] = col;
+  s_digit_origin_row[3] = row2;
+  prv_draw_digit(s_digit_vals[3], col, row2, 3);
 }
 
 static void prv_start_animation_for_mask(void) {
@@ -240,10 +260,6 @@ static void prv_tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   bool minute_changed = (s_last_minute != tick_time->tm_min);
   if(minute_changed) {
     prv_build_time_mask(tick_time);
-    prv_start_animation_for_mask();
-    if(!s_anim_timer && prv_any_active_anim()) {
-      s_anim_timer = app_timer_register(ANIM_FRAME_MS, prv_anim_timer_callback, NULL);
-    }
     layer_mark_dirty(s_canvas_layer);
   }
 }
@@ -286,7 +302,14 @@ static void prv_canvas_update(Layer *layer, GContext *ctx) {
       if(!s_time_mask[mask_idx(x, y)] || s_col_anim[x].active) {
         continue;
       }
-      uint8_t glyph = (uint8_t)((s_time_seed + (uint32_t)(x * 131) + (uint32_t)(y * 17)) % 52);
+      uint8_t owner = s_time_owner ? s_time_owner[mask_idx(x, y)] : 0xFF;
+      if(owner == 0xFF) {
+        continue;
+      }
+      int local_x = x - s_digit_origin_col[owner];
+      int local_y = y - s_digit_origin_row[owner];
+      uint8_t glyph = (uint8_t)((s_digit_vals[owner] * 97u + owner * 131u +
+                                 (uint32_t)(local_x * 17) + (uint32_t)(local_y * 23)) % 52);
       prv_draw_glyph(ctx, x, y, GColorWhite, glyph);
     }
   }
@@ -336,7 +359,14 @@ static void prv_canvas_update(Layer *layer, GContext *ctx) {
   for(int y = 0; y < s_rows; y++) {
     for(int x = 0; x < s_cols; x++) {
       if(s_time_mask[mask_idx(x, y)]) {
-        uint8_t glyph = (uint8_t)((s_time_seed + (uint32_t)(x * 131) + (uint32_t)(y * 17)) % 52);
+        uint8_t owner = s_time_owner ? s_time_owner[mask_idx(x, y)] : 0xFF;
+        if(owner == 0xFF) {
+          continue;
+        }
+        int local_x = x - s_digit_origin_col[owner];
+        int local_y = y - s_digit_origin_row[owner];
+        uint8_t glyph = (uint8_t)((s_digit_vals[owner] * 97u + owner * 131u +
+                                   (uint32_t)(local_x * 17) + (uint32_t)(local_y * 23)) % 52);
         prv_draw_glyph(ctx, x, y, GColorWhite, glyph);
       }
     }
@@ -352,9 +382,13 @@ static void prv_window_load(Window *window) {
   s_rows = bounds.size.h / s_cell_h;
 
   s_time_mask = malloc(s_cols * s_rows);
+  s_time_owner = malloc(s_cols * s_rows);
   s_col_anim = malloc(sizeof(ColAnim) * s_cols);
   if(s_time_mask) {
     memset(s_time_mask, 0, s_cols * s_rows);
+  }
+  if(s_time_owner) {
+    memset(s_time_owner, 0xFF, s_cols * s_rows);
   }
   if(s_col_anim) {
     memset(s_col_anim, 0, sizeof(ColAnim) * s_cols);
@@ -382,6 +416,8 @@ static void prv_window_unload(Window *window) {
 
   free(s_time_mask);
   s_time_mask = NULL;
+  free(s_time_owner);
+  s_time_owner = NULL;
   free(s_col_anim);
   s_col_anim = NULL;
 }
